@@ -10,9 +10,13 @@
 # (emulator-smoke.yml, run once per architecture: 32-bit armhf and 64-bit
 # arm64). `full` marks every version used by the full-matrix
 # lane (emulator-full.yml, label/nightly-gated).
-smoke_version: "3.4.0"
+#
+# 3.5.0 (fw 10.03) is the first release that requires encrypted RPC on port
+# 4700; 3.4.0 and older keep the plaintext path covered.
+smoke_version: "3.5.0"
 
 full_versions:
+  - "3.5.0"
   - "3.4.0"
   - "3.3.1"
   - "3.2.0"
@@ -23,6 +27,7 @@ full_versions:
 # plate solves overrun the imager's 30 s window. Each entry is a <version>; the
 # lane provisions its iscope_64 variant and runs it as model S50P.
 arm64_versions:
+  - "3.5.0"
   - "3.4.0"
 
 # A version can be declared a delta of a prior full release here if its
