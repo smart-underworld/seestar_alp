@@ -91,6 +91,7 @@ long rtsp_tx_audio(void) { return 0; }
 long rtsp_tx_video(void) { return 0; }
 
 /* rk_aiq (ISP/3A control not already covered by stub_rkaiq.c) */
+long rk_aiq_uapi2_ae_register(void) { return 0; }
 long rk_aiq_uapi2_getFocusMode(void) { return 0; }
 long rk_aiq_uapi2_getFocusRange(void) { return 0; }
 long rk_aiq_uapi2_getFocusWin(void) { return 0; }

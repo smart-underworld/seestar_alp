@@ -1640,6 +1640,37 @@ static size_t af_rewrite_if_fail(const void *buf, size_t count, char *out, size_
     return af_replace_needle((const char *)buf, count, "\"state\":\"cancel\"", out, out_cap);
 }
 
+/* Firmware 10.03+ encrypts the control-socket messages, so write()/send() only
+ * ever see "rpc1:" ciphertext there. Apply the same AutoFocus spoof to the
+ * plaintext on its way into the cipher instead. The firmware sizes its frame
+ * from the plaintext length, so this rewrite must not change the length: the
+ * bytes "complete" needs are taken from the end of the "Timestamp" value
+ * (nine decimals, which nothing depends on to that precision).
+ *
+ * Rewrites buf in place; returns 1 if it did. */
+static int af_rewrite_same_length(char *buf, size_t count) {
+    static const char ts_key[] = "\"Timestamp\":\"";
+    if (!memmem(buf, count, AF_MARKER, strlen(AF_MARKER))) return 0;
+    const char *needle = "\"state\":\"fail\"";
+    char *state = memmem(buf, count, needle, strlen(needle));
+    if (!state) {
+        needle = "\"state\":\"cancel\"";
+        state = memmem(buf, count, needle, strlen(needle));
+    }
+    if (!state) return 0;
+    char *ts = memmem(buf, (size_t)(state - buf), ts_key, strlen(ts_key));
+    if (!ts) return 0;
+    ts += strlen(ts_key);
+    char *ts_end = memchr(ts, '"', (size_t)(state - ts));
+    size_t grow = strlen(AF_COMPLETE) - strlen(needle);
+    if (!ts_end || (size_t)(ts_end - ts) <= grow) return 0;
+    /* Slide everything between the timestamp and "state" left over the
+     * dropped digits, which leaves room for the longer state. */
+    memmove(ts_end - grow, ts_end, (size_t)(state - ts_end));
+    memcpy(state - grow, AF_COMPLETE, strlen(AF_COMPLETE));
+    return 1;
+}
+
 /* Wheel-position observation (read-only — nothing is rewritten here): the
  * firmware's own "Event":"WheelMove","state":"complete","position":N
  * notification is the only reliable signal we have for which slot the wheel
@@ -1658,6 +1689,26 @@ static void observe_wheel_position(const void *buf, size_t count) {
     g_wheel_position = val;
     fprintf(stderr, "[hwid_stub] observed WheelMove complete position=%d\n", val);
     fflush(stderr);
+}
+
+/* The encrypted counterpart of the write()/send() hooks below (see
+ * af_rewrite_same_length). */
+int EVP_EncryptUpdate(void *ctx, unsigned char *out, int *outl,
+                      const unsigned char *in, int inl) {
+    static int (*real)(void *, unsigned char *, int *, const unsigned char *, int) = NULL;
+    if (!real) real = dlsym(RTLD_NEXT, "EVP_EncryptUpdate");
+    /* out == NULL feeds AAD, which is not a message. */
+    if (out && in && inl > 0) observe_wheel_position(in, (size_t)inl);
+    if (out && in && inl > 0 && inl < AF_SCRATCH_CAP) {
+        char scratch[AF_SCRATCH_CAP];
+        memcpy(scratch, in, (size_t)inl);
+        if (af_rewrite_same_length(scratch, (size_t)inl)) {
+            fprintf(stderr, "[hwid_stub] AutoFocus fail/cancel -> complete (spoofed, encrypted)\n");
+            fflush(stderr);
+            return real(ctx, out, outl, (const unsigned char *)scratch, inl);
+        }
+    }
+    return real(ctx, out, outl, in, inl);
 }
 
 /* Live-view star injection: substitute the star-mode preview frame's pixel
