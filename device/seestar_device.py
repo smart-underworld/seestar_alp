@@ -28,6 +28,7 @@ from pyhocon import ConfigFactory
 from device.abstract_device import MessageParams, StartStackParams, Schedule
 from device.config import Config
 from device import horizon
+from device import rpc_crypto
 from device.version import Version  # type: ignore
 from device.seestar_util import Util
 from device.event_callbacks import *
@@ -119,6 +120,12 @@ class Seestar:
         # Socket bytes read during the inline auth handshake, preserved for
         # the receive_message_thread to process once it starts.
         self._auth_leftover: str = ""
+        # Firmware 10.03+ whole-message encryption. All three are per-connection:
+        # the session keys; (command id, challenge) of the last verify_client;
+        # and whether other commands must wait for its reply.
+        self._rpc_session: Optional[rpc_crypto.RpcSession] = None
+        self._verify_request: Optional[tuple[Any, str]] = None
+        self._verify_gate: bool = False
         # Firmware 7.18+ auth is opt-in (interop_pem configured) and self-healing:
         # the socket stays up even while unauthenticated (the event stream flows
         # fine without auth), and the heartbeat loop retries auth until it lands.
@@ -327,7 +334,7 @@ class Seestar:
                     parsed = None
                     if line.strip():
                         try:
-                            parsed = json.loads(line)
+                            parsed = json.loads(self._decode_line(line))
                         except Exception:
                             parsed = None
                     if (
@@ -336,6 +343,7 @@ class Seestar:
                         and "Event" not in parsed
                     ):
                         self._auth_leftover = carry + buf
+                        self._on_verify_reply(parsed)
                         return parsed
                     carry += line + "\r\n"
                 try:
@@ -416,6 +424,16 @@ class Seestar:
             # unit's hardware/licence check rather than this client, so it can
             # read false for a verified connection.  Don't second-guess it.
             if has_envelope:
+                if (
+                    rpc_crypto.wants_message_crypto(verify_resp["result"])
+                    and self._rpc_session is None
+                ):
+                    self.logger.error(
+                        f"{self.device_name}: the scope requires encrypted commands "
+                        "but its session key could not be unwrapped -- check that "
+                        "interop_pem is the key for this firmware."
+                    )
+                    return False
                 self.logger.info("Authentication successful")
                 return True
 
@@ -446,6 +464,54 @@ class Seestar:
         except Exception as e:
             self.logger.warning(f"Authentication error: {e}")
             return False
+        finally:
+            # No reply, or an unusable one: stop holding commands back.
+            self._end_verify()
+
+    # Sent in plaintext even on an encrypted connection, and never held back.
+    _PLAINTEXT_METHODS = frozenset({"get_verify_str", "verify_client"})
+    # Longest a command waits for the verify_client reply (_auth_rpc_sync's
+    # timeout plus slack).
+    _VERIFY_WAIT_S = 10.0
+
+    def _end_verify(self) -> None:
+        self._verify_gate = False
+
+    def _on_verify_reply(self, parsed: dict) -> None:
+        """Install the session keys if ``parsed`` answers our verify_client.
+
+        Called by whichever code reads the socket, before it looks at the next
+        line: on firmware 10.03 that line is already encrypted.
+        """
+        request = self._verify_request
+        if request is None or parsed.get("id") != request[0] or "Event" in parsed:
+            return
+        session = None
+        result = parsed.get("result")
+        if parsed.get("code", 0) == 0 and rpc_crypto.wants_message_crypto(result):
+            try:
+                self._load_interop_pem()
+                session = rpc_crypto.RpcSession.from_envelope(
+                    self._interop_pem, request[1], result["key_envelope"]
+                )
+            except Exception as e:
+                self.logger.warning(f"Could not set up encrypted RPC: {e}")
+        with self._socket_write_lock:
+            # Unchanged unless the socket was retired or a new verify was sent.
+            if self._verify_request is request:
+                self._rpc_session = session
+                self._verify_request = None
+                self._verify_gate = False
+
+    def _decode_line(self, line: str) -> str:
+        """Decrypt one received line if it is encrypted. Plaintext lines (all of
+        older firmware, and a few 10.03 replies) pass through."""
+        if not line.startswith(rpc_crypto.PREFIX):
+            return line
+        session = self._rpc_session
+        if session is None:
+            raise rpc_crypto.RpcCryptoError("encrypted message without a session")
+        return session.decrypt(line)
 
     # Minimum seconds between auth attempts. A busy scope keeps timing out
     # get_verify_str (~10s each); throttle so we don't hammer while waiting for
@@ -556,19 +622,59 @@ class Seestar:
                 # self.s cannot land between them.
                 self.logger.debug(f"sending: {data}")
                 failure: Optional[OSError] = None
-                with self._socket_write_lock:
-                    sock = self.s
-                    if sock is not None:
-                        try:
-                            sock.sendall(
-                                data.encode()
-                            )  # TODO: would utf-8 or unicode_escaped help here
-                            return True
-                        except OSError as e:
-                            # Retire the socket before releasing the lock, so no
-                            # waiting writer can append to a half-written stream.
-                            failure = e
-                            self._retire_socket_locked(sock)
+                message = self._parse_outgoing(data)
+                method = message.get("method")
+                deadline = time.monotonic() + self._VERIFY_WAIT_S
+                while True:
+                    with self._socket_write_lock:
+                        sock = self.s
+                        held = (
+                            sock is not None
+                            and self._verify_gate
+                            and method not in self._PLAINTEXT_METHODS
+                        )
+                        if sock is not None and not held:
+                            try:
+                                # Encrypt under the lock: the scope rejects a
+                                # message whose counter arrives out of order.
+                                payload = data
+                                if method == "verify_client":
+                                    params = message.get("params") or {}
+                                    self._verify_request = (
+                                        message.get("id"),
+                                        params.get("data", ""),
+                                    )
+                                    self._verify_gate = True
+                                elif (
+                                    self._rpc_session is not None
+                                    and method not in self._PLAINTEXT_METHODS
+                                ):
+                                    payload = (
+                                        self._rpc_session.encrypt(data.rstrip("\r\n"))
+                                        + "\r\n"
+                                    )
+                                sock.sendall(
+                                    payload.encode()
+                                )  # TODO: would utf-8 or unicode_escaped help here
+                                return True
+                            except OSError as e:
+                                # Retire the socket before releasing the lock, so
+                                # no waiting writer can append to a half-written
+                                # stream.
+                                failure = e
+                                self._retire_socket_locked(sock)
+                    if not held:
+                        break
+                    # The receive thread must not wait: it reads the reply.
+                    if (
+                        threading.current_thread() is self.get_msg_thread
+                        or time.monotonic() >= deadline
+                    ):
+                        self.logger.warning(
+                            f"Not sent while authenticating: {data.strip()}"
+                        )
+                        return False
+                    time.sleep(0.05)
                 if sock is None:
                     # Another writer may have just retired a failed socket. Join
                     # its single-flight reconnect and retry, rather than drop
@@ -592,8 +698,19 @@ class Seestar:
             self.logger.error("General error trying to send message: %s", data)
             return False
 
+    @staticmethod
+    def _parse_outgoing(data: str) -> dict:
+        try:
+            message = json.loads(data)
+        except ValueError:
+            return {}
+        return message if isinstance(message, dict) else {}
+
     def socket_force_close(self) -> None:
         with self._socket_write_lock:
+            self._rpc_session = None
+            self._verify_request = None
+            self._verify_gate = False
             sock, self.s = self.s, None
             if sock is not None:
                 try:
@@ -606,6 +723,9 @@ class Seestar:
         fresh chance before the auth-gap warning fires."""
         self.is_connected = False
         self.is_authenticated = False
+        self._rpc_session = None
+        self._verify_request = None
+        self._verify_gate = False
         self._connection_had_sync_reply = False
         self._consecutive_sync_timeouts = 0
         self._auth_gap_logged = False
@@ -908,6 +1028,12 @@ class Seestar:
                     first_msg = msg_remainder[0:first_index]
                     msg_remainder = msg_remainder[first_index + 2 :]
                     try:
+                        first_msg = self._decode_line(first_msg)
+                    except rpc_crypto.RpcCryptoError as e:
+                        self.logger.warning(f"Dropping unreadable message: {e}")
+                        first_index = msg_remainder.find("\r\n")
+                        continue
+                    try:
                         parsed_data = json.loads(first_msg)
                     except Exception as e:
                         self.logger.exception(e)
@@ -929,6 +1055,7 @@ class Seestar:
                         # that wakes on response_dict already sees the update.
                         if parsed_data["method"] == "get_device_state":
                             self._update_eq_mode_from_device_state(parsed_data)
+                        self._on_verify_reply(parsed_data)
                         # keep a running queue of last 100 responses for sync call results
                         self.response_dict[parsed_data["id"]] = parsed_data
 
