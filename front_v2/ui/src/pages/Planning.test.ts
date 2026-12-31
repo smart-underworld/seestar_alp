@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/svelte";
-import { writable } from "svelte/store";
+import { fireEvent, render, screen } from "@testing-library/svelte";
+import { get, writable } from "svelte/store";
 
 // Planning.svelte uses fetch() from onMount for its data — mocking that reliably
 // in jsdom/onMount context is not supported here. These tests cover the static
@@ -24,6 +24,12 @@ vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
 }));
 
 import Planning from "./Planning.svelte";
+import { api } from "../lib/api";
+import { isConnected } from "../lib/stores/deviceStore";
+import { replaceScheduleDraft, scheduleDrafts } from "../lib/stores/scheduleDrafts";
+import { push } from "svelte-spa-router";
+
+vi.mock("svelte-spa-router", () => ({ push: vi.fn().mockResolvedValue(undefined) }));
 
 describe("Planning — page structure", () => {
   it("renders the Planning page heading", () => {
@@ -52,9 +58,27 @@ describe("Planning — page structure", () => {
     expect(screen.getByLabelText("Overlap %")).toBeInTheDocument();
   });
 
-  it("renders Send to Schedule button (disabled when offline)", () => {
+  it("adds a target to the offline draft without writing to the live queue", async () => {
+    replaceScheduleDraft(1, []);
+    vi.mocked(api.devices.schedule.addItem).mockClear();
     render(Planning);
-    const btn = screen.getByRole("button", { name: /Send/ });
-    expect(btn).toBeDisabled();
+    await fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await fireEvent.input(screen.getByLabelText("Target Name"), { target: { value: "S Per" } });
+    await fireEvent.input(screen.getByLabelText("Right Ascension"), { target: { value: "02h22m51.7s" } });
+    await fireEvent.input(screen.getByLabelText("Declination"), { target: { value: "+58d35m11.4s" } });
+    // The scope may reconnect while the draft dialog is open.
+    (isConnected as ReturnType<typeof writable<boolean>>).set(true);
+    try {
+      await fireEvent.click(screen.getByRole("button", { name: "Add to Draft" }));
+      expect(get(scheduleDrafts)[1]).toEqual([expect.objectContaining({
+        action: "start_mosaic",
+        params: expect.objectContaining({ target_name: "S Per", ra_num: 1, dec_num: 1 }),
+      })]);
+      expect(api.devices.schedule.addItem).not.toHaveBeenCalled();
+      expect(push).toHaveBeenCalledWith("/schedule?draft");
+    } finally {
+      (isConnected as ReturnType<typeof writable<boolean>>).set(false);
+      replaceScheduleDraft(1, []);
+    }
   });
 });

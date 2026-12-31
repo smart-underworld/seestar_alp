@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { writable } from "svelte/store";
+
+vi.mock("svelte-spa-router", () => ({
+  push: vi.fn(),
+  querystring: writable<string>(""),
+}));
 
 // svelte-dnd-action uses browser layout APIs not available in jsdom
 vi.mock("svelte-dnd-action", () => ({
@@ -63,7 +68,10 @@ vi.mock("../lib/api", () => ({
 
 import * as deviceStore from "../lib/stores/deviceStore";
 import Schedule from "./Schedule.svelte";
+import { querystring } from "svelte-spa-router";
+import { addToScheduleDraft, replaceScheduleDraft } from "../lib/stores/scheduleDrafts";
 
+const mockQuerystring = querystring as ReturnType<typeof writable<string>>;
 const mockIsConnected = deviceStore.isConnected as ReturnType<typeof writable<boolean>>;
 const mockActiveDevNum = deviceStore.activeDevNum as ReturnType<typeof writable<number>>;
 
@@ -77,7 +85,10 @@ global.URL.revokeObjectURL = vi.fn();
 
 beforeEach(() => {
   mockIsConnected.set(false);
+  mockQuerystring.set("");
   mockActiveDevNum.set(1);
+  replaceScheduleDraft(1, []);
+  replaceScheduleDraft(2, []);
   mockScheduleGet.mockReset();
   mockScheduleAddItem.mockReset();
   mockScheduleDeleteItem.mockReset();
@@ -112,6 +123,34 @@ describe("Schedule — offline", () => {
     render(Schedule);
     expect(screen.queryByText(/▶ Start/)).not.toBeInTheDocument();
     expect(screen.getByText("Action Library")).toBeInTheDocument();
+  });
+
+  it("edits a shared draft for the selected scope without touching the live queue", async () => {
+    addToScheduleDraft(1, "start_mosaic", { target_name: "S Per", ra_num: 1, dec_num: 1 });
+    render(Schedule);
+    expect(await screen.findByText(/S Per/)).toBeInTheDocument();
+    mockActiveDevNum.set(2);
+    await waitFor(() => expect(screen.queryByText(/S Per/)).not.toBeInTheDocument());
+    mockActiveDevNum.set(1);
+    expect(await screen.findByText(/S Per/)).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole("button", { name: /Remove/ }));
+    expect(await screen.findByText("Draft is empty")).toBeInTheDocument();
+    expect(mockScheduleGet).not.toHaveBeenCalled();
+    expect(mockScheduleDeleteItem).not.toHaveBeenCalled();
+    expect(mockScheduleClear).not.toHaveBeenCalled();
+  });
+
+  it("keeps a requested draft separate when its scope reconnects", async () => {
+    mockQuerystring.set("draft");
+    addToScheduleDraft(1, "start_mosaic", { target_name: "IC 434" });
+    render(Schedule);
+    mockIsConnected.set(true);
+    expect(await screen.findByText("Editing the offline draft.")).toBeInTheDocument();
+    expect(screen.getByText(/IC 434/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^▶ Start$/ })).not.toBeInTheDocument();
+    expect(mockScheduleGet).not.toHaveBeenCalled();
+    expect(mockScheduleAddItem).not.toHaveBeenCalled();
   });
 });
 
@@ -273,7 +312,7 @@ describe("Schedule — offline building", () => {
     );
     screen.getByRole("button", { name: /\+ Add to Schedule/i }).click();
     await waitFor(() =>
-      expect(screen.getByText("1 item in queue")).toBeInTheDocument(),
+      expect(screen.getByText("1 item in draft")).toBeInTheDocument(),
     );
     // Device API should NOT have been called (offline)
     expect(mockScheduleAddItem).not.toHaveBeenCalled();
@@ -285,11 +324,11 @@ describe("Schedule — offline building", () => {
     const parkChip = await waitFor(() => screen.getByRole("button", { name: /^Park$/i }));
     parkChip.click();
     await waitFor(() => screen.getByRole("button", { name: /\+ Add to Schedule/i })).then(b => b.click());
-    await waitFor(() => expect(screen.getByText("1 item in queue")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("1 item in draft")).toBeInTheDocument());
     // Now delete it
     screen.getByRole("button", { name: /Remove/i }).click();
     await waitFor(() =>
-      expect(screen.getByText(/queue is empty/i)).toBeInTheDocument(),
+      expect(screen.getByText(/draft is empty/i)).toBeInTheDocument(),
     );
     expect(mockScheduleDeleteItem).not.toHaveBeenCalled();
   });
@@ -299,7 +338,7 @@ describe("Schedule — offline building", () => {
     const parkChip = await waitFor(() => screen.getByRole("button", { name: /^Park$/i }));
     parkChip.click();
     await waitFor(() => screen.getByRole("button", { name: /\+ Add to Schedule/i })).then(b => b.click());
-    await waitFor(() => expect(screen.getByText("1 item in queue")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("1 item in draft")).toBeInTheDocument());
     expect(screen.getByTitle(/Download schedule/i)).toBeInTheDocument();
   });
 });
@@ -358,7 +397,7 @@ describe("Schedule — server library", () => {
     await waitFor(() => expect(screen.getByText("nightly")).toBeInTheDocument());
     screen.getByRole("button", { name: /^Load$/i }).click();
     await waitFor(() =>
-      expect(screen.getByText("1 item in queue")).toBeInTheDocument(),
+      expect(screen.getByText("1 item in draft")).toBeInTheDocument(),
     );
     expect(mockScheduleImport).not.toHaveBeenCalled(); // offline — local only
   });
