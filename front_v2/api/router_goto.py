@@ -70,22 +70,29 @@ def _search_local(query: str) -> dict | None:
 
 
 def _search_simbad(query: str) -> dict | None:
-    """Query Simbad SESAME service. Returns {ra, dec, name} or None."""
+    """Return coordinates from SIMBAD, trying Harvard if Strasbourg fails."""
     try:
-        from astroquery.simbad import Simbad  # type: ignore
+        from astroquery.simbad import SimbadClass
+    except ImportError as exc:
+        logger.warning("SIMBAD search unavailable: %s", exc)
+        return None
 
-        table = Simbad.query_object(query)
-        if table is None or len(table) == 0:
-            return None
-        row = table[0]
-        main_id = str(row.get("MAIN_ID", row.get("main_id", query)))
-        ra = str(row.get("RA", row.get("ra", "")))
-        dec = str(row.get("DEC", row.get("dec", "")))
-        if not ra:
-            return None
-        return {"ra": ra, "dec": dec, "name": main_id}
-    except Exception as exc:
-        logger.warning("Simbad search failed for %r: %s", query, exc)
+    for server in ("simbad.cds.unistra.fr", "simbad.harvard.edu"):
+        try:
+            client = SimbadClass()
+            client.server = server
+            table = client.query_object(query)
+            if table is None or len(table) == 0:
+                return None
+            row = table[0]
+            main_id = str(row.get("MAIN_ID", row.get("main_id", query)))
+            ra = str(row.get("RA", row.get("ra", "")))
+            dec = str(row.get("DEC", row.get("dec", "")))
+            if not ra:
+                return None
+            return {"ra": ra, "dec": dec, "name": main_id}
+        except Exception as exc:
+            logger.warning("SIMBAD search for %r via %s failed: %s", query, server, exc)
     return None
 
 
