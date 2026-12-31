@@ -33,6 +33,9 @@
 
   // Whether the AstroMosaic scripts are loaded
   let mosaicReady = false;
+  let mosaicUpdate = 0;
+
+  onDestroy(() => { mosaicUpdate += 1; });
 
   async function load() {
     try {
@@ -67,7 +70,7 @@
     await loadScript("https://code.jquery.com/jquery-1.12.1.min.js");
     await loadScript("https://aladin.cds.unistra.fr/AladinLite/api/v3/latest/aladin.js");
     await loadScript("https://www.gstatic.com/charts/loader.js");
-    await loadScript("/AstroMosaicEngine.js");
+    await loadScript("/AstroMosaicEngine.js?v=2");
 
     // Replicate the classic template's inline <script> — AstroMosaicEngine.js
     // only provides StartAstroMosaicViewerEngine; the caller glue lives here.
@@ -96,6 +99,7 @@
 
     const runUpdate = () => {
       if (isProgrammaticUpdate) return;
+      const update = ++mosaicUpdate;
       const get = (id: string) => (document.getElementById(id) as HTMLInputElement)?.value ?? "";
       const num = (id: string, def = 0) => Number(get(id)) || def;
 
@@ -143,6 +147,11 @@
           null,
           viewer_params.grid_overlap ?? 20,
           {
+            resolveTargetName: async (target: string) => {
+              const { result } = await api.devices.search($activeDevNum, target, "simbad");
+              return result;
+            },
+            isCurrentUpdate: () => update === mosaicUpdate,
             isRepositionModeFunc: viewer_params.isRepositionModeFunc,
             repositionTargetFunc: viewer_params.repositionTargetFunc,
             sun_rise_set: () => ({ sunset: 0, sunrise: 0 }),
@@ -348,7 +357,7 @@
     <div id="dayvisibility-panel-text"  style="display:none;"></div>
     <div id="yearvisibility-panel-text" style="display:none;"></div>
     <div id="status-text" style="display:none;"></div>
-    <div id="error-text"  style="display:none;"></div>
+    <div id="error-text" role="status"></div>
   {/if}
 </div>
 
