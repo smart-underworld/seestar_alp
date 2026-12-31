@@ -2,6 +2,8 @@
   import { onMount, onDestroy } from "svelte";
   import { activeDevNum, isConnected } from "../lib/stores/deviceStore";
   import { api } from "../lib/api";
+  import { push } from "svelte-spa-router";
+  import { addToScheduleDraft } from "../lib/stores/scheduleDrafts";
 
   interface PlanningData {
     lat: number;
@@ -19,6 +21,8 @@
 
   // AstroMosaic "Send to Schedule" modal state
   let schedModal = false;
+  let schedDevice = 0;
+  let schedToDraft = false;
   let schedTarget = "";
   let schedRa = "";
   let schedDec = "";
@@ -171,10 +175,6 @@
       setTimeout(runUpdate, 500);
     }
 
-    // Wire the "Send to Schedule" button
-    const btn = document.getElementById("open_send_to_schedule_modal_btn");
-    if (btn) btn.addEventListener("click", openSchedModal);
-
     mosaicReady = true;
   }
 
@@ -214,6 +214,8 @@
       schedDec = "";
     }
 
+    schedDevice = $activeDevNum;
+    schedToDraft = !$isConnected;
     schedError = "";
     schedModal = true;
   }
@@ -232,10 +234,15 @@
   }
 
   async function sendToSchedule() {
+    if (schedAdding) return;
+    if (schedDevice !== $activeDevNum) {
+      schedError = "The selected scope changed. Reopen Send to Schedule.";
+      return;
+    }
     schedAdding = true;
     schedError = "";
     try {
-      await api.devices.schedule.addItem($activeDevNum, "start_mosaic", {
+      const params = {
         target_name:           schedTarget,
         ra:                    schedRa,
         dec:                   schedDec,
@@ -246,8 +253,15 @@
         ra_num:                schedGridX,
         dec_num:               schedGridY,
         panel_overlap_percent: schedOverlap,
-      });
-      schedModal = false;
+      };
+      if (schedToDraft || !$isConnected) {
+        addToScheduleDraft(schedDevice, "start_mosaic", params);
+        schedModal = false;
+        await push("/schedule?draft");
+      } else {
+        await api.devices.schedule.addItem(schedDevice, "start_mosaic", params);
+        schedModal = false;
+      }
     } catch (e) {
       schedError = String(e);
     } finally {
@@ -328,7 +342,7 @@
         <div class="ctrl-cell">
           <p class="ctrl-label">Send to Schedule</p>
           <button class="btn btn-secondary" type="button" id="open_send_to_schedule_modal_btn"
-            disabled={!$isConnected}>
+            on:click={openSchedModal}>
             📅 Send
           </button>
         </div>
@@ -411,7 +425,7 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" on:click={() => (schedModal = false)}>Cancel</button>
         <button class="btn btn-primary" on:click={sendToSchedule} disabled={schedAdding || !schedRa || !schedDec}>
-          {schedAdding ? "Adding…" : "Add to Schedule"}
+          {schedAdding ? "Adding…" : (schedToDraft || !$isConnected) ? "Add to Draft" : "Add to Schedule"}
         </button>
       </div>
     </div>

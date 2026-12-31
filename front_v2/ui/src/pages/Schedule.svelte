@@ -3,6 +3,8 @@
   import { dndzone } from "svelte-dnd-action";
   import { activeDevNum, isConnected } from "../lib/stores/deviceStore";
   import { api } from "../lib/api";
+  import { push, querystring } from "svelte-spa-router";
+  import { addToScheduleDraft, newDraftItemId, replaceScheduleDraft, scheduleDrafts } from "../lib/stores/scheduleDrafts";
   import type { ScheduleItem, ScheduleLibraryFile } from "../lib/api";
 
   // ---- Action definitions -----------------------------------------------
@@ -193,6 +195,11 @@
   type DndItem = ScheduleItem & { id: string };
 
   let items: DndItem[] = [];
+  let queueRequest = 0;
+  $: useLiveQueue = $isConnected && $querystring !== "draft";
+  $: draftItems = $scheduleDrafts[$activeDevNum] ?? [];
+  $: if (!useLiveQueue) items = toDndItems(draftItems);
+  $: scheduleView = `${$activeDevNum}:${useLiveQueue}`;
   let schedState = "";
   let isStackingPaused = false;
   let currentItemId = "";
@@ -364,29 +371,44 @@
 
   // ---- API actions -------------------------------------------------------
 
+  function saveDraftItems(next: DndItem[]) {
+    replaceScheduleDraft($activeDevNum, next.map(({ id: _id, ...item }) => item));
+  }
+
   async function load() {
+    const request = ++queueRequest;
+    const device = $activeDevNum;
+    if (!useLiveQueue) {
+      loading = false;
+      return;
+    }
     loading = true;
     error = "";
     try {
-      if ($isConnected) {
-        const sched = await api.devices.schedule.get($activeDevNum);
-        schedState = (sched.state as string) ?? "";
-        items = toDndItems((sched.list as ScheduleItem[]) ?? []);
-        isStackingPaused = Boolean(sched.is_stacking_paused);
-        currentItemId = (sched.current_item_id as string) ?? "";
-        curSchedulerItem = (sched.cur_scheduler_item as Record<string, unknown>) ?? null;
-      } else {
-        schedState = "";
-        isStackingPaused = false;
-        currentItemId = "";
-        curSchedulerItem = null;
-        // Keep existing items when going offline so the draft isn't lost
-      }
+      const sched = await api.devices.schedule.get(device);
+      if (request !== queueRequest || device !== $activeDevNum || !useLiveQueue) return;
+      schedState = (sched.state as string) ?? "";
+      items = toDndItems((sched.list as ScheduleItem[]) ?? []);
+      isStackingPaused = Boolean(sched.is_stacking_paused);
+      currentItemId = (sched.current_item_id as string) ?? "";
+      curSchedulerItem = (sched.cur_scheduler_item as Record<string, unknown>) ?? null;
     } catch (e) {
-      error = String(e);
+      if (request === queueRequest) error = String(e);
     } finally {
-      loading = false;
+      if (request === queueRequest) loading = false;
     }
+  }
+
+  function switchScheduleView() {
+    cancelEdit();
+    confirmClear = false;
+    error = "";
+    schedState = "";
+    isStackingPaused = false;
+    currentItemId = "";
+    curSchedulerItem = null;
+    if (useLiveQueue) items = [];
+    void load();
   }
 
   async function loadLibrary() {
@@ -442,17 +464,11 @@
         (params as Record<string, unknown>).max_devices = maxDevices;
       }
 
-      if ($isConnected) {
+      if (useLiveQueue) {
         await api.devices.schedule.addItem($activeDevNum, action, params);
         await load();
       } else {
-        const newId = crypto.randomUUID();
-        items = [...items, {
-          id: newId,
-          schedule_item_id: newId,
-          action,
-          params: params as Record<string, unknown>,
-        }];
+        addToScheduleDraft($activeDevNum, action, params);
       }
     } catch (e) {
       error = String(e);
@@ -465,10 +481,15 @@
     error = "";
     if (editingItemId === itemId) cancelEdit();
     try {
-      if ($isConnected) {
-        await api.devices.schedule.deleteItem($activeDevNum, itemId);
+      if (useLiveQueue) {
+        const device = $activeDevNum;
+        await api.devices.schedule.deleteItem(device, itemId);
+        if (useLiveQueue && device === $activeDevNum) {
+          items = items.filter((i) => i.id !== itemId);
+        }
+      } else {
+        saveDraftItems(items.filter((i) => i.id !== itemId));
       }
-      items = items.filter((i) => i.id !== itemId);
     } catch (e) {
       error = String(e);
     }
@@ -563,7 +584,7 @@
       const idx = items.findIndex((i) => i.id === editingItemId);
       const nextItem = items[idx + 1];
 
-      if ($isConnected) {
+      if (useLiveQueue) {
         await api.devices.schedule.deleteItem($activeDevNum, editingItemId);
         if (nextItem) {
           await api.devices.schedule.insertItem($activeDevNum, action, params as Record<string, unknown>, nextItem.id);
@@ -573,11 +594,9 @@
         cancelEdit();
         await load();
       } else {
-        items = items.map((i) =>
-          i.id === editingItemId
-            ? { ...i, action, params: params as Record<string, unknown> }
-            : i
-        );
+        saveDraftItems(items.map((i) =>
+          i.id === editingItemId ? { ...i, action, params } : i
+        ));
         cancelEdit();
       }
     } catch (e) {
@@ -588,6 +607,7 @@
   }
 
   async function setState(state: "start" | "stop" | "pause" | "resume") {
+    if (!useLiveQueue) return;
     error = "";
     try {
       await api.devices.schedule.setState($activeDevNum, state);
@@ -601,10 +621,14 @@
     confirmClear = false;
     error = "";
     try {
-      if ($isConnected) {
-        await api.devices.schedule.clear($activeDevNum);
+      if (useLiveQueue) {
+        const device = $activeDevNum;
+        await api.devices.schedule.clear(device);
+        if (!useLiveQueue || device !== $activeDevNum) return;
+        items = [];
+      } else {
+        saveDraftItems([]);
       }
-      items = [];
       schedState = "";
       isStackingPaused = false;
       currentItemId = "";
@@ -654,7 +678,7 @@
         ? (parsed.list as ScheduleItem[])
         : [];
     if (rawList.length === 0) { error = "No schedule items found in file."; return; }
-    if ($isConnected) {
+    if (useLiveQueue) {
       const result = await api.devices.schedule.importSchedule($activeDevNum, content) as Record<string, unknown>;
       if (result?.code === -1) {
         error = `Import failed: ${result["message"] ?? JSON.stringify(result)}`;
@@ -662,9 +686,9 @@
         await load();
       }
     } else {
-      items = toDndItems(rawList.map((item) => ({
+      replaceScheduleDraft($activeDevNum, rawList.map((item) => ({
         ...item,
-        schedule_item_id: item.schedule_item_id ?? crypto.randomUUID(),
+        schedule_item_id: item.schedule_item_id ?? newDraftItemId(),
       })));
     }
   }
@@ -675,12 +699,13 @@
     reordering = true;
     error = "";
     items = newOrder;
-    if ($isConnected) {
+    if (useLiveQueue) {
+      const device = $activeDevNum;
       try {
-        await api.devices.schedule.clear($activeDevNum);
+        await api.devices.schedule.clear(device);
         for (const item of newOrder) {
           await api.devices.schedule.addItem(
-            $activeDevNum,
+            device,
             item.action,
             (item.params ?? {}) as Record<string, unknown> | unknown[]
           );
@@ -690,6 +715,8 @@
         error = String(e);
         await load();
       }
+    } else {
+      saveDraftItems(newOrder);
     }
     reordering = false;
   }
@@ -772,10 +799,12 @@
 
   // ---- Lifecycle ---------------------------------------------------------
 
-  onMount(() => { load(); loadLibrary(); });
-  $: if ($activeDevNum) load();
-  $: $isConnected, load();
-  onDestroy(stopAutoRefresh);
+  onMount(() => { void loadLibrary(); });
+  $: scheduleView, switchScheduleView();
+  onDestroy(() => {
+    queueRequest += 1;
+    stopAutoRefresh();
+  });
 </script>
 
 <div class="page-hero">
@@ -787,6 +816,16 @@
 {#if !$isConnected}
   <div class="alert alert-warning offline-notice">
     Scope is offline — build and save schedules locally. Connect to start the schedule.
+  </div>
+{:else if !useLiveQueue}
+  <div class="alert alert-info offline-notice">
+    Editing the offline draft.
+    <button class="btn-link" type="button" on:click={() => push("/schedule")}>View live queue</button>
+  </div>
+{:else if draftItems.length}
+  <div class="alert alert-info offline-notice">
+    An offline draft is available for this scope.
+    <button class="btn-link" type="button" on:click={() => push("/schedule?draft")}>View draft</button>
   </div>
 {/if}
 
@@ -1035,7 +1074,7 @@
       <!-- Queue header -->
       <div class="queue-header">
         <div class="queue-header-left">
-          <p class="panel-title" style="margin:0">Queue</p>
+          <p class="panel-title" style="margin:0">{useLiveQueue ? "Queue" : "Offline Draft"}</p>
           {#if schedState}
             <span class="sched-state-badge {stateColorClass(schedState)}">
               {isActive(schedState) && isStackingPaused ? "paused" : schedState}
@@ -1043,7 +1082,7 @@
           {/if}
         </div>
         <div class="queue-actions">
-          {#if $isConnected}
+          {#if useLiveQueue}
             <button
               class="btn btn-secondary btn-sm"
               on:click={load}
@@ -1053,7 +1092,7 @@
               {loading ? "…" : "↻"}
             </button>
           {/if}
-          {#if $isConnected && !isActive(schedState)}
+          {#if useLiveQueue && !isActive(schedState)}
             <button
               class="btn btn-primary btn-sm"
               on:click={() => setState("start")}
@@ -1061,7 +1100,7 @@
             >
               ▶ Start
             </button>
-          {:else if $isConnected && isActive(schedState)}
+          {:else if useLiveQueue && isActive(schedState)}
             {#if isStackingPaused}
               <button class="btn btn-secondary btn-sm" on:click={() => setState("resume")}>
                 ▶ Resume
@@ -1125,14 +1164,15 @@
       {:else if items.length === 0}
         <div class="empty-queue">
           <div class="empty-icon">📋</div>
-          <div class="empty-text">Queue is empty</div>
+          <div class="empty-text">{useLiveQueue ? "Queue is empty" : "Draft is empty"}</div>
           <div class="empty-sub">Select an action from the library and click "Add to Schedule".</div>
         </div>
       {:else}
         <div class="queue-count">
-          {items.length} item{items.length !== 1 ? "s" : ""} in queue
+          {items.length} item{items.length !== 1 ? "s" : ""} in {useLiveQueue ? "queue" : "draft"}
         </div>
 
+        {#key scheduleView}
         <div
           class="dnd-list"
           use:dndzone={{ items, dragDisabled: isActive(schedState) || reordering }}
@@ -1200,6 +1240,7 @@
             </div>
           {/each}
         </div>
+        {/key}
       {/if}
     </div>
   </div>
