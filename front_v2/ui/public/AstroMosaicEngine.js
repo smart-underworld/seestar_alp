@@ -437,7 +437,7 @@ function StartAstroMosaicViewerEngine(
         if (isNaN(radec[1])) {
             return [];
         }
-        if (parseFloat(decparts[0]) < 0) {
+        if (decparts[0].startsWith('-')) {
             radec[1] = -radec[1];
         }
         return radec;
@@ -1572,8 +1572,8 @@ function StartAstroMosaicViewerEngine(
         }
     }
 
-    // Resolve image coordinates from Sesame database using name
-    function EngineViewImageByName()
+    // Resolve image coordinates by name.
+    async function EngineViewImageByName()
     {
         console.log('EngineViewImageByName');
 
@@ -1583,6 +1583,36 @@ function StartAstroMosaicViewerEngine(
                 document.getElementById(engine_panels.status_text).innerHTML = "RA/DEC " + resolved_coordinates;
             }
             image_target = resolved_coordinates;
+            EngineViewImageByType();
+            return;
+        }
+
+        if (engine_native_resources?.resolveTargetName) {
+            const status = document.getElementById(engine_panels.error_text);
+            if (status) status.textContent = 'Resolving name…';
+
+            let result;
+            try {
+                result = await engine_native_resources.resolveTargetName(image_target);
+            } catch (error) {
+                if (engine_native_resources.isCurrentUpdate?.() !== false && status) {
+                    status.textContent = 'Could not search SIMBAD.';
+                }
+                console.error('SIMBAD search failed', error);
+                return;
+            }
+            if (engine_native_resources.isCurrentUpdate?.() === false) return;
+
+            const ra = Number(result?.ra ?? NaN);
+            const dec = Number(result?.dec ?? NaN);
+            if (!Number.isFinite(ra) || !Number.isFinite(dec)) {
+                if (status) status.textContent = 'Could not resolve ' + image_target + ' in SIMBAD.';
+                return;
+            }
+
+            image_target = 'd ' + ra.toFixed(10) + ' ' + dec.toFixed(10);
+            target_name_found();
+            if (status) status.textContent = '';
             EngineViewImageByType();
             return;
         }
